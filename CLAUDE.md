@@ -16,6 +16,12 @@ See the umbrella `../CLAUDE.md` for the product.
   per-attempt challenge nonce. After the interactive factors succeed once, the relay
   issues an `auth_key` the client stores and replays via `AuthProof.key`, so a user is
   prompted only on a device's first connection. `ErrCode::BadAuth` = wrong credential.
+- **Proof of possession (wire-additive, no version bump):** a client appends a
+  `RegisterExt{pop}` after its encoded `Register` (`encode_register`; relays read it with
+  `decode_client`, older relays ignore the trailing bytes). The relay answers a capable
+  client with `RelayMsg::PopChallenge{nonce, relay_pk}` (index 7); the client re-sends
+  `Register` with `PopProof{nonce, mac = pop_proof(X25519(sk, relay_pk), …)}`. A wrong proof
+  gets `ErrCode::BadProof` (index 7). Only clients that sent the extension see either.
 - `PeerMsg` (peer↔peer, relay never sees it): `Punch`, `PunchAck`, `Data`,
   `KeepAlive`, `Hello/HelloAck{pubkey,salt}` (direct-IP, relay-less path).
   `Hello2/HelloAck2{pubkey,salt,eph,caps}` = forward-secret direct-IP handshake, appended

@@ -194,6 +194,28 @@ pub enum ErrCode {
 	/// Appended last (index 6) so earlier variant indices stay stable on the wire; only
 	/// v4 clients — the only ones a v4 relay ever auth-challenges — need to decode it.
 	BadAuth,
+	/// A [`PopProof`] did not prove possession of the registering public key. Appended last
+	/// (index 7); only clients that sent a [`RegisterExt`] ever receive it.
+	BadProof,
+}
+
+/// Wire-additive extension appended AFTER an encoded [`ClientMsg::Register`] (see
+/// [`encode_register`] / [`decode_client`]). Its presence tells the relay the client can
+/// prove possession of its key; bincode ignores trailing bytes, so a relay that predates it
+/// decodes the `Register` and ignores the extension.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterExt {
+	/// The answer to a [`RelayMsg::PopChallenge`]; `None` until the relay asks.
+	pub pop: Option<PopProof>,
+}
+
+/// Proof that the registering client holds the private key of `Register.pubkey`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PopProof {
+	/// Echo of [`RelayMsg::PopChallenge::nonce`].
+	pub nonce: [u8; 16],
+	/// [`pop_proof`] over the X25519 secret shared with the challenge's `relay_pk`.
+	pub mac: [u8; 32],
 }
 
 /// Messages sent **client → relay**.
@@ -311,6 +333,15 @@ pub enum RelayMsg {
 		/// Per-attempt challenge nonce to fold into the password proof (and echo back).
 		nonce: [u8; 16],
 	},
+	/// Asks a client that sent a [`RegisterExt`] to prove it holds its private key: it
+	/// answers by re-sending `Register` with [`RegisterExt::pop`] built by [`pop_proof`]
+	/// from `X25519(own secret, relay_pk)`. Appended last (index 7); only sent to clients
+	/// that advertised the extension, so older clients never see it.
+	PopChallenge {
+		nonce: [u8; 16],
+		/// A one-off relay X25519 public key for this challenge.
+		relay_pk: [u8; 32],
+	},
 }
 
 /// Messages sent **peer ↔ peer** directly (after hole punching), or wrapped in
@@ -400,6 +431,46 @@ pub fn password_proof(nonce: &[u8; 16], password: &str) -> [u8; 32] {
 	h.update(nonce);
 	h.update(password.as_bytes());
 	h.finalize().into()
+}
+
+/// The MAC of a [`PopProof`]: `SHA-256(label || shared || nonce || client_pk || relay_pk)`,
+/// where `shared = X25519(client secret, relay_pk) = X25519(relay secret, client_pk)`. Only
+/// the holder of the client's private key (or of the relay's one-off key) can compute it.
+/// All inputs are fixed-length, so the plain hash is an unambiguous MAC here.
+pub fn pop_proof(
+	shared: &[u8; 32],
+	nonce: &[u8; 16],
+	client_pk: &PublicKey,
+	relay_pk: &[u8; 32],
+) -> [u8; 32] {
+	use sha2::{Digest, Sha256};
+	let mut h = Sha256::new();
+	h.update(b"pulsar-relay-pop-v1");
+	h.update(shared);
+	h.update(nonce);
+	h.update(client_pk);
+	h.update(relay_pk);
+	h.finalize().into()
+}
+
+/// Encode a `Register` with its [`RegisterExt`] appended (one datagram).
+pub fn encode_register(msg: &ClientMsg, ext: &RegisterExt) -> Vec<u8> {
+	let mut out = encode(msg);
+	out.extend_from_slice(&encode(ext));
+	out
+}
+
+/// Decode a client datagram, returning the [`RegisterExt`] a `Register` carries (if any).
+/// A missing or malformed extension yields `None`: the client is treated as one that
+/// predates it.
+pub fn decode_client(buf: &[u8]) -> Result<(ClientMsg, Option<RegisterExt>), bincode::Error> {
+	let mut rest = buf;
+	let msg: ClientMsg = bincode::deserialize_from(&mut rest)?;
+	let ext = match msg {
+		ClientMsg::Register { .. } if !rest.is_empty() => bincode::deserialize(rest).ok(),
+		_ => None,
+	};
+	Ok((msg, ext))
 }
 
 /// Encode any protocol message to bytes (one datagram).
@@ -809,5 +880,58 @@ mod tests {
 			decode::<OldPeerMsg>(&v2).is_err(),
 			"old peers must ignore Hello2"
 		);
+	}
+
+	/// A relay that predates [`RegisterExt`] decodes a `Register` with the extension appended
+	/// (bincode ignores trailing bytes), and a new relay reads both forms.
+	#[test]
+	fn register_ext_is_wire_additive() {
+		let reg = ClientMsg::Register {
+			version: PROTOCOL_VERSION,
+			pubkey: [3; 32],
+			name: Some("pc".into()),
+			auth: None,
+		};
+		let ext = RegisterExt {
+			pop: Some(PopProof {
+				nonce: [1; 16],
+				mac: [2; 32],
+			}),
+		};
+		let wire = encode_register(&reg, &ext);
+		assert_eq!(decode::<ClientMsg>(&wire).unwrap(), reg, "old relay view");
+		assert_eq!(decode_client(&wire).unwrap(), (reg.clone(), Some(ext)));
+		assert_eq!(decode_client(&encode(&reg)).unwrap(), (reg.clone(), None));
+		let capable = encode_register(&reg, &RegisterExt::default());
+		assert_eq!(
+			decode_client(&capable).unwrap().1,
+			Some(RegisterExt { pop: None })
+		);
+		// Non-Register messages never carry one.
+		let hb = ClientMsg::Heartbeat {
+			id: DeviceId(123_456_789),
+			token: Token([0; 16]),
+		};
+		assert_eq!(decode_client(&encode(&hb)).unwrap(), (hb, None));
+	}
+
+	/// New variants are appended, so existing indices stay stable on the wire.
+	#[test]
+	fn pop_variants_are_appended() {
+		let c = encode(&RelayMsg::PopChallenge {
+			nonce: [0; 16],
+			relay_pk: [0; 32],
+		});
+		assert_eq!(&c[..4], &7u32.to_le_bytes());
+		assert_eq!(&encode(&ErrCode::BadProof)[..4], &7u32.to_le_bytes());
+	}
+
+	#[test]
+	fn pop_proof_binds_every_input() {
+		let base = pop_proof(&[1; 32], &[2; 16], &[3; 32], &[4; 32]);
+		assert_ne!(base, pop_proof(&[9; 32], &[2; 16], &[3; 32], &[4; 32]));
+		assert_ne!(base, pop_proof(&[1; 32], &[9; 16], &[3; 32], &[4; 32]));
+		assert_ne!(base, pop_proof(&[1; 32], &[2; 16], &[9; 32], &[4; 32]));
+		assert_ne!(base, pop_proof(&[1; 32], &[2; 16], &[3; 32], &[9; 32]));
 	}
 }
