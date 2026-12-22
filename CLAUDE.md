@@ -22,6 +22,11 @@ See the umbrella `../CLAUDE.md` for the product.
   client with `RelayMsg::PopChallenge{nonce, relay_pk}` (index 7); the client re-sends
   `Register` with `PopProof{nonce, mac = pop_proof(X25519(sk, relay_pk), …)}`. A wrong proof
   gets `ErrCode::BadProof` (index 7). Only clients that sent the extension see either.
+- **A session's data limit (wire-additive, no version bump):** a relay with one appends a
+  `SessionExt{total_bytes}` to its encoded `PeerFound` and `Incoming` (`encode_session`; clients
+  read it with `decode_relay`, older clients ignore the trailing bytes). After that many bytes
+  of `RelayData` payloads, both directions together, the relay drops everything of the session;
+  clients stop file copies in time, so that the picture stays.
 - `PeerMsg` (peer↔peer, relay never sees it): `Punch`, `PunchAck`, `Data`,
   `KeepAlive`, `Hello/HelloAck{pubkey,salt}` (direct-IP, relay-less path).
   `Hello2/HelloAck2{pubkey,salt,eph,caps}` = forward-secret direct-IP handshake, appended

@@ -478,6 +478,44 @@ pub fn decode_client(buf: &[u8]) -> Result<(ClientMsg, Option<RegisterExt>), bin
 	Ok((msg, ext))
 }
 
+/// What a relay says about a session, appended to the datagram of a `PeerFound` or an `Incoming`,
+/// so that both ends hear it.
+///
+/// Clients that predate it ignore the trailing bytes ([`decode`] always has), and a relay that
+/// predates it sends none, so this needs no new [`PROTOCOL_VERSION`]. New fields go to the end.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionExt {
+	/// The relay drops everything of the session once it has forwarded this many bytes, both
+	/// directions together: the lengths of the `RelayData` payloads. 0 = no limit.
+	pub total_bytes: u64,
+}
+
+/// Encode a `PeerFound` or `Incoming` with its [`SessionExt`] appended (one datagram). An extension
+/// that says nothing is left out.
+pub fn encode_session(msg: &RelayMsg, ext: &SessionExt) -> Vec<u8> {
+	let mut out = encode(msg);
+	if *ext != SessionExt::default() {
+		out.extend_from_slice(&encode(ext));
+	}
+	out
+}
+
+/// Decode a relay datagram, returning the [`SessionExt`] a `PeerFound` or `Incoming` carries (if
+/// any). A missing or malformed one yields `None`, as from a relay that predates it.
+pub fn decode_relay(buf: &[u8]) -> Result<(RelayMsg, Option<SessionExt>), bincode::Error> {
+	let msg: RelayMsg = decode(buf)?;
+	let ext = match msg {
+		RelayMsg::PeerFound { .. } | RelayMsg::Incoming { .. } => {
+			let used = bincode::serialized_size(&msg)? as usize;
+			buf.get(used..)
+				.filter(|rest| !rest.is_empty())
+				.and_then(|rest| decode(rest).ok())
+		}
+		_ => None,
+	};
+	Ok((msg, ext))
+}
+
 /// Encode any protocol message to bytes (one datagram).
 pub fn encode<T: Serialize>(msg: &T) -> Vec<u8> {
 	bincode::serialize(msg).expect("protocol messages are always serializable")
@@ -938,5 +976,50 @@ mod tests {
 		assert_ne!(base, pop_proof(&[1; 32], &[9; 16], &[3; 32], &[4; 32]));
 		assert_ne!(base, pop_proof(&[1; 32], &[2; 16], &[9; 32], &[4; 32]));
 		assert_ne!(base, pop_proof(&[1; 32], &[2; 16], &[3; 32], &[9; 32]));
+	}
+
+	#[test]
+	fn a_sessions_limit_is_additive() {
+		let id = DeviceId::new(123_456_789).unwrap();
+		let addr: SocketAddr = "203.0.113.7:5000".parse().unwrap();
+		let ext = SessionExt {
+			total_bytes: 20_000_000_000,
+		};
+		for m in [
+			RelayMsg::Incoming {
+				from: id,
+				from_addr: addr,
+				session: 7,
+				hello: vec![4, 5],
+			},
+			RelayMsg::PeerFound {
+				target: id,
+				target_addr: addr,
+				session: 7,
+				answer: vec![6, 7],
+				rate_cap_kbps: 20_000,
+			},
+		] {
+			let wire = encode_session(&m, &ext);
+			// Exactly this, as clients read it by hand, too.
+			assert_eq!(
+				wire,
+				[encode(&m), 20_000_000_000u64.to_le_bytes().to_vec()].concat()
+			);
+			// An older client.
+			assert_eq!(decode::<RelayMsg>(&wire).unwrap(), m);
+			assert_eq!(decode_relay(&wire).unwrap(), (m.clone(), Some(ext)));
+			// An older relay, one without a limit, and a later one with more to say.
+			assert_eq!(decode_relay(&encode(&m)).unwrap(), (m.clone(), None));
+			assert_eq!(encode_session(&m, &SessionExt::default()), encode(&m));
+			assert_eq!(decode_relay(&wire[..wire.len() - 1]).unwrap().1, None);
+			let more = [&wire[..], &[1, 2, 3]].concat();
+			assert_eq!(decode_relay(&more).unwrap().1, Some(ext));
+		}
+		let other = [encode(&RelayMsg::HeartbeatAck), vec![9; 8]].concat();
+		assert_eq!(
+			decode_relay(&other).unwrap(),
+			(RelayMsg::HeartbeatAck, None)
+		);
 	}
 }
