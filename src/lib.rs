@@ -464,10 +464,15 @@ pub fn encode_register(msg: &ClientMsg, ext: &RegisterExt) -> Vec<u8> {
 /// A missing or malformed extension yields `None`: the client is treated as one that
 /// predates it.
 pub fn decode_client(buf: &[u8]) -> Result<(ClientMsg, Option<RegisterExt>), bincode::Error> {
-	let mut rest = buf;
-	let msg: ClientMsg = bincode::deserialize_from(&mut rest)?;
+	let msg: ClientMsg = decode(buf)?;
 	let ext = match msg {
-		ClientMsg::Register { .. } if !rest.is_empty() => bincode::deserialize(rest).ok(),
+		// The extension follows the message, whose encoded length is its serialized size.
+		ClientMsg::Register { .. } => {
+			let used = bincode::serialized_size(&msg)? as usize;
+			buf.get(used..)
+				.filter(|rest| !rest.is_empty())
+				.and_then(|rest| decode(rest).ok())
+		}
 		_ => None,
 	};
 	Ok((msg, ext))
